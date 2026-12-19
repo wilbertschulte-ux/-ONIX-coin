@@ -1,3 +1,5 @@
+const crypto = require('node:crypto');
+
 const {
   FORTUNE_WHEEL_WEEKLY_CONFIG_VERSION,
   IPHONE_DUO_CAMPAIGN_CAPACITY,
@@ -5,7 +7,9 @@ const {
 const {
   STAGING_CONFIRMATION,
   createDeploymentIsolationConfig,
+  createVerifiedProductionDatabaseConfig,
 } = require('./deploymentIsolation');
+const { checkWeeklyFortuneWheelStorageReadiness } = require('./fortuneWheelWeeklyApi');
 const {
   LEGACY_FORTUNE_WHEEL_CAMPAIGN_KEYS,
   PRIMARY_LEGACY_FORTUNE_WHEEL_CAMPAIGN_KEY,
@@ -18,6 +22,10 @@ const WEEKLY_CAMPAIGN_KEY = WEEKLY_FORTUNE_WHEEL_CAMPAIGN_KEY;
 const PHYSICAL_PRIZE_CODE = 'iphone_duo';
 const REQUIRED_ACCOUNT_RECOVERY_LEDGER_VERSION = 1;
 const MIGRATION_CONFIRMATION = `APPLY ${LEGACY_CAMPAIGN_KEYS.join(',')} TO ${WEEKLY_CAMPAIGN_KEY}`;
+const PRODUCTION_MIGRATION_CONFIRMATION =
+  `APPLY PRODUCTION ${LEGACY_CAMPAIGN_KEYS.join(',')} TO ${WEEKLY_CAMPAIGN_KEY}`;
+const PRODUCTION_MAINTENANCE_CONFIRMATION = 'CONFIRM PRODUCTION WRITES QUIESCED';
+const INDEX_SWITCH_CONFIRMATION = 'DROP EXACT LEGACY PROGRESS INDEX';
 
 const COLLECTIONS = Object.freeze({
   progress: 'fortune_wheel_progress',
@@ -421,15 +429,41 @@ function assertMigrationEnvironment({
   apply = false,
   confirmation = '',
   backupReference = '',
+  maintenanceConfirmation = '',
   accountRecoveryLedgerVersion = 0,
 } = {}) {
-  const deployment = createDeploymentIsolationConfig(environment);
-  if (!deployment.staging) {
-    fail('MIGRATION_STAGING_REQUIRED', 'Fortune Wheel migration is allowed only in confirmed staging');
-  }
+  const isolation = createDeploymentIsolationConfig(environment);
+  const deployment = isolation.staging
+    ? isolation
+    : createVerifiedProductionDatabaseConfig(environment);
   if (!apply) return Object.freeze({ deployment, apply: false });
-  if (environment.FORTUNE_WHEEL_MIGRATION_WRITE_ENABLED !== 'true') {
-    fail('MIGRATION_WRITE_NOT_ENABLED', 'Migration writes require an explicit write enable flag');
+
+  if (deployment.productionVerified) {
+    if (environment.FORTUNE_WHEEL_PRODUCTION_MIGRATION_WRITE_ENABLED !== 'true') {
+      fail(
+        'PRODUCTION_MIGRATION_WRITE_NOT_ENABLED',
+        'Production migration writes require a separate explicit write enable flag'
+      );
+    }
+    if (maintenanceConfirmation !== PRODUCTION_MAINTENANCE_CONFIRMATION) {
+      fail(
+        'PRODUCTION_MIGRATION_MAINTENANCE_NOT_CONFIRMED',
+        'Production writes must be quiesced before migration'
+      );
+    }
+    if (confirmation !== PRODUCTION_MIGRATION_CONFIRMATION) {
+      fail(
+        'PRODUCTION_MIGRATION_CONFIRMATION_MISMATCH',
+        'Production migration confirmation phrase does not match'
+      );
+    }
+  } else {
+    if (environment.FORTUNE_WHEEL_MIGRATION_WRITE_ENABLED !== 'true') {
+      fail('MIGRATION_WRITE_NOT_ENABLED', 'Migration writes require an explicit write enable flag');
+    }
+    if (confirmation !== MIGRATION_CONFIRMATION) {
+      fail('MIGRATION_CONFIRMATION_MISMATCH', 'Migration confirmation phrase does not match');
+    }
   }
   if (environment.FORTUNE_WHEEL_MIGRATION_TARGET !== WEEKLY_CAMPAIGN_KEY) {
     fail('MIGRATION_TARGET_MISMATCH', 'Migration target campaign is not explicitly confirmed');
@@ -440,13 +474,32 @@ function assertMigrationEnvironment({
       'Account Recovery must support the entitlement ledger before migration writes are allowed'
     );
   }
-  if (confirmation !== MIGRATION_CONFIRMATION) {
-    fail('MIGRATION_CONFIRMATION_MISMATCH', 'Migration confirmation phrase does not match');
-  }
   if (!/^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$/.test(String(backupReference || ''))) {
-    fail('MIGRATION_BACKUP_REQUIRED', 'A verified staging backup reference is required');
+    fail('MIGRATION_BACKUP_REQUIRED', 'A verified backup reference is required');
   }
   return Object.freeze({ deployment, apply: true, backupReference: String(backupReference) });
+}
+
+function digestDocuments(documents) {
+  return crypto.createHash('sha256').update(JSON.stringify(documents)).digest('hex');
+}
+
+async function loadPreservationSnapshot(connection) {
+  const db = connection?.db;
+  if (!db) fail('MIGRATION_DATABASE_REQUIRED', 'A MongoDB connection is required');
+  const names = ['users', COLLECTIONS.progress, COLLECTIONS.requests];
+  const result = {};
+  for (const name of names) {
+    const documents = (await collectionExists(db, name))
+      ? await db.collection(name).find({}).sort({ _id: 1 }).toArray()
+      : [];
+    result[name] = Object.freeze({ count: documents.length, digest: digestDocuments(documents) });
+  }
+  return Object.freeze(result);
+}
+
+function preservationMatches(before, after) {
+  return JSON.stringify(before) === JSON.stringify(after);
 }
 
 async function collectionExists(db, name) {
@@ -525,6 +578,7 @@ async function applyFortuneWheelMigration({
   environment,
   confirmation,
   backupReference,
+  maintenanceConfirmation,
   accountRecoveryLedgerVersion,
 }) {
   const safety = assertMigrationEnvironment({
@@ -532,12 +586,14 @@ async function applyFortuneWheelMigration({
     apply: true,
     confirmation,
     backupReference,
+    maintenanceConfirmation,
     accountRecoveryLedgerVersion,
   });
   if (connection?.name !== safety.deployment.mongoDatabase) {
-    fail('MIGRATION_DATABASE_MISMATCH', 'Connected database does not match confirmed staging database');
+    fail('MIGRATION_DATABASE_MISMATCH', 'Connected database does not match verified deployment database');
   }
 
+  const preservationBefore = await loadPreservationSnapshot(connection);
   const before = analyzeFortuneWheelMigration(await loadMigrationSnapshot(connection));
   if (!before.ok) fail('MIGRATION_PREFLIGHT_BLOCKED', 'Migration preflight has blockers', before.blockers);
   const db = connection.db;
@@ -591,7 +647,174 @@ async function applyFortuneWheelMigration({
   if (!after.ok || after.operations.backfillEntitlements.length > 0 || after.operations.createInventory) {
     fail('MIGRATION_VERIFICATION_FAILED', 'Post-migration verification did not reach an idempotent state');
   }
-  return Object.freeze({ applied: true, before, after, backupReference: safety.backupReference });
+  const preservationAfter = await loadPreservationSnapshot(connection);
+  if (!preservationMatches(preservationBefore, preservationAfter)) {
+    fail(
+      'MIGRATION_PRESERVATION_FAILED',
+      'Migration changed protected balances, progress, or Physical Prize Requests'
+    );
+  }
+  return Object.freeze({
+    applied: true,
+    before,
+    after,
+    preservation: Object.freeze({ verified: true, before: preservationBefore, after: preservationAfter }),
+    backupReference: safety.backupReference,
+  });
+}
+
+function exactIndexMatches(index, required) {
+  const expectedPartial = required.options?.partialFilterExpression || null;
+  return Boolean(
+    index &&
+    index.name === required.name &&
+    sameIndexKey(index.key, required.key) &&
+    Boolean(index.unique) === Boolean(required.unique) &&
+    !index.sparse &&
+    !index.hidden &&
+    JSON.stringify(index.partialFilterExpression || null) === JSON.stringify(expectedPartial)
+  );
+}
+
+async function findFirstDuplicate(db, pipeline) {
+  if (!(await collectionExists(db, COLLECTIONS.progress))) return null;
+  const [duplicate] = await db.collection(COLLECTIONS.progress).aggregate([
+    ...pipeline,
+    { $limit: 1 },
+  ]).toArray();
+  return duplicate || null;
+}
+
+async function planFortuneWheelIndexSwitch({ connection } = {}) {
+  const db = connection?.db;
+  if (!db) fail('INDEX_SWITCH_DATABASE_REQUIRED', 'A MongoDB connection is required');
+  const indexesByCollection = {};
+  for (const collectionName of Object.values(COLLECTIONS)) {
+    indexesByCollection[collectionName] = await readIndexes(db, collectionName);
+  }
+  const indexes = indexesByCollection[COLLECTIONS.progress];
+  const blockers = [];
+  const legacyByName = indexes.find((index) => index.name === REQUIRED_INDEXES.progressLegacy.name);
+  const legacyByKey = indexes.find((index) => sameIndexKey(
+    index.key,
+    REQUIRED_INDEXES.progressLegacy.key
+  ));
+  if (legacyByName && !exactIndexMatches(legacyByName, REQUIRED_INDEXES.progressLegacy)) {
+    blockers.push({ code: 'INDEX_SWITCH_LEGACY_INDEX_MISMATCH' });
+  } else if (legacyByKey && legacyByKey.name !== REQUIRED_INDEXES.progressLegacy.name) {
+    blockers.push({ code: 'INDEX_SWITCH_LEGACY_INDEX_NAME_MISMATCH' });
+  }
+
+  for (const [name, required] of Object.entries(REQUIRED_INDEXES)) {
+    if (name === 'progressLegacy') continue;
+    const actual = indexesByCollection[required.collection]
+      .find((index) => index.name === required.name);
+    if (!exactIndexMatches(actual, required)) {
+      blockers.push({ code: 'INDEX_SWITCH_REQUIRED_INDEX_NOT_READY', index: name });
+    }
+  }
+
+  const weeklyDuplicate = await findFirstDuplicate(db, [
+    {
+      $group: {
+        _id: { campaignKey: '$campaignKey', telegramId: '$telegramId', weekKey: '$weekKey' },
+        count: { $sum: 1 },
+      },
+    },
+    { $match: { count: { $gt: 1 } } },
+  ]);
+  if (weeklyDuplicate) blockers.push({ code: 'INDEX_SWITCH_WEEKLY_DUPLICATE' });
+
+  const idempotencyDuplicate = await findFirstDuplicate(db, [
+    { $unwind: '$claims' },
+    { $match: { 'claims.idempotencyKey': { $type: 'string' } } },
+    {
+      $group: {
+        _id: {
+          campaignKey: '$campaignKey',
+          telegramId: '$telegramId',
+          idempotencyKey: '$claims.idempotencyKey',
+        },
+        count: { $sum: 1 },
+      },
+    },
+    { $match: { count: { $gt: 1 } } },
+  ]);
+  if (idempotencyDuplicate) blockers.push({ code: 'INDEX_SWITCH_IDEMPOTENCY_DUPLICATE' });
+
+  return Object.freeze({
+    ok: blockers.length === 0,
+    dryRun: true,
+    legacyIndexPresent: Boolean(legacyByName),
+    legacyIndexName: legacyByName?.name || null,
+    blockers: Object.freeze(blockers),
+  });
+}
+
+async function applyFortuneWheelIndexSwitch({
+  connection,
+  environment,
+  apply = false,
+  confirmation,
+  backupReference,
+  maintenanceConfirmation,
+  accountRecoveryLedgerVersion,
+  indexSwitchConfirmation = '',
+} = {}) {
+  const safety = assertMigrationEnvironment({
+    environment,
+    apply,
+    confirmation,
+    backupReference,
+    maintenanceConfirmation,
+    accountRecoveryLedgerVersion,
+  });
+  if (connection?.name !== safety.deployment.mongoDatabase) {
+    fail('INDEX_SWITCH_DATABASE_MISMATCH', 'Connected database does not match verified deployment database');
+  }
+  const before = await planFortuneWheelIndexSwitch({ connection });
+  if (!before.ok) fail('INDEX_SWITCH_PREFLIGHT_BLOCKED', 'Index switch preflight has blockers', before);
+  if (!apply) return Object.freeze({ applied: false, before });
+  if (indexSwitchConfirmation !== INDEX_SWITCH_CONFIRMATION) {
+    fail('INDEX_SWITCH_CONFIRMATION_MISMATCH', 'Index switch confirmation phrase does not match');
+  }
+
+  let partialState = 'NO_INDEX_CHANGE';
+  try {
+    if (before.legacyIndexPresent) {
+      await connection.db.collection(COLLECTIONS.progress).dropIndex(
+        REQUIRED_INDEXES.progressLegacy.name
+      );
+      partialState = 'LEGACY_INDEX_DROPPED';
+    }
+    const after = await planFortuneWheelIndexSwitch({ connection });
+    if (!after.ok || after.legacyIndexPresent) {
+      fail('INDEX_SWITCH_VERIFICATION_FAILED', 'Index inventory verification failed', {
+        partialState,
+        after,
+      });
+    }
+    const readiness = await checkWeeklyFortuneWheelStorageReadiness({ connection });
+    if (!readiness.ready) {
+      fail('INDEX_SWITCH_READINESS_FAILED', 'Weekly storage readiness failed after index switch', {
+        partialState,
+        readinessCode: readiness.code,
+      });
+    }
+    return Object.freeze({
+      applied: before.legacyIndexPresent,
+      partialState: before.legacyIndexPresent ? 'LEGACY_INDEX_DROPPED_AND_VERIFIED' : 'ALREADY_SWITCHED',
+      before,
+      after,
+      readiness: Object.freeze({ ready: true, code: readiness.code }),
+    });
+  } catch (error) {
+    if (error instanceof FortuneWheelMigrationError && error.details?.partialState) throw error;
+    fail('INDEX_SWITCH_PARTIAL_FAILURE', 'Index switch did not complete', {
+      partialState,
+      causeCode: error?.code || 'INDEX_SWITCH_FAILED',
+    });
+  }
 }
 
 module.exports = {
@@ -600,13 +823,19 @@ module.exports = {
   LEGACY_CAMPAIGN_KEY,
   LEGACY_CAMPAIGN_KEYS,
   MIGRATION_CONFIRMATION,
+  INDEX_SWITCH_CONFIRMATION,
   PHYSICAL_PRIZE_CODE,
+  PRODUCTION_MAINTENANCE_CONFIRMATION,
+  PRODUCTION_MIGRATION_CONFIRMATION,
   REQUIRED_ACCOUNT_RECOVERY_LEDGER_VERSION,
   REQUIRED_INDEXES,
   WEEKLY_CAMPAIGN_KEY,
   analyzeFortuneWheelMigration,
+  applyFortuneWheelIndexSwitch,
   applyFortuneWheelMigration,
   assertMigrationEnvironment,
   loadMigrationSnapshot,
+  loadPreservationSnapshot,
+  planFortuneWheelIndexSwitch,
   sameIndexKey,
 };

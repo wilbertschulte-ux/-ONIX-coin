@@ -63,7 +63,20 @@ function stagingEnvironment(overrides = {}) {
   };
 }
 
+function productionEnvironment(overrides = {}) {
+  return {
+    ...stagingEnvironment(),
+    ONIX_DEPLOY_ENV: 'production',
+    PRODUCTION_DEPLOYMENT_CONFIRMATION: 'ONIX_PRODUCTION_ONLY',
+    MONGO_URI: 'mongodb+srv://onix-production.example.mongodb.net/test',
+    PRODUCTION_MONGODB_DATABASE: 'test',
+    PRODUCTION_MONGODB_ALLOWED_HOSTS: 'onix-production.example.mongodb.net',
+    ...overrides,
+  };
+}
+
 function readyConnection({
+  databaseName = 'onix_staging',
   legacyIndex = false,
   inventory = true,
   unknownLegacy = false,
@@ -89,7 +102,7 @@ function readyConnection({
     ],
   };
   return {
-    name: 'onix_staging',
+    name: databaseName,
     db: {
       collection(name) {
         return {
@@ -163,6 +176,32 @@ test('readiness accepts the post-switch weekly index and rejects the obsolete le
     connection: readyConnection({ ambiguousLegacy: true }), environment: stagingEnvironment(),
   });
   assert.equal(ambiguousLegacyOwnership.code, 'WEEKLY_LEGACY_OWNERSHIP_AMBIGUOUS');
+});
+
+test('weekly production readiness requires verified database identity without activating campaign', async () => {
+  const ready = await checkWeeklyFortuneWheelReadiness({
+    connection: readyConnection({ databaseName: 'test' }),
+    environment: productionEnvironment(),
+  });
+  assert.equal(ready.ready, true);
+  assert.equal(ready.code, 'WEEKLY_READY');
+
+  const implicit = await checkWeeklyFortuneWheelReadiness({
+    connection: readyConnection({ databaseName: 'test' }),
+    environment: productionEnvironment({ ONIX_DEPLOY_ENV: '' }),
+  });
+  assert.equal(implicit.ready, false);
+  assert.equal(implicit.code, 'PRODUCTION_ENVIRONMENT_NOT_EXPLICIT');
+
+  const wrongDatabase = await checkWeeklyFortuneWheelReadiness({
+    connection: readyConnection({ databaseName: 'other' }),
+    environment: productionEnvironment(),
+  });
+  assert.equal(wrongDatabase.code, 'WEEKLY_DATABASE_MISMATCH');
+
+  const disabled = getFortuneWheelCampaignConfig({});
+  assert.equal(disabled.enabled, false);
+  assert.equal(disabled.approved, false);
 });
 
 test('weekly status exposes UTC reset, limits, claims, effective probabilities and legacy requests', () => {

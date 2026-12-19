@@ -7,7 +7,10 @@ const {
   FORTUNE_WHEEL_ENTITLEMENT_LEDGER_RECOVERY_VERSION,
   lookupPhysicalPrizeRequestsForCompatibility,
 } = require('./accountRecovery');
-const { createDeploymentIsolationConfig } = require('./deploymentIsolation');
+const {
+  createDeploymentIsolationConfig,
+  createVerifiedProductionDatabaseConfig,
+} = require('./deploymentIsolation');
 const {
   FortuneWheelInventoryError,
   reservePhysicalPrizeEntitlement,
@@ -165,7 +168,9 @@ async function checkWeeklyFortuneWheelReadiness({
   if (mode !== WEEKLY_MODE) return { ready: false, mode, code: 'WEEKLY_MODE_DISABLED' };
   try {
     const isolation = createDeploymentIsolationConfig(environment);
-    if (!isolation.staging) return { ready: false, mode, code: 'WEEKLY_STAGING_REQUIRED' };
+    const deployment = isolation.staging
+      ? isolation
+      : createVerifiedProductionDatabaseConfig(environment);
     getFortuneWheelRandomSecret(environment);
     if (String(environment.FORTUNE_WHEEL_CAMPAIGN_KEY || '') !== WEEKLY_CAMPAIGN_KEY) {
       return { ready: false, mode, code: 'WEEKLY_CAMPAIGN_KEY_INVALID' };
@@ -176,7 +181,7 @@ async function checkWeeklyFortuneWheelReadiness({
     if (recoveryVersion !== REQUIRED_RECOVERY_VERSION) {
       return { ready: false, mode, code: 'WEEKLY_ACCOUNT_RECOVERY_NOT_READY' };
     }
-    if (!connection?.db || connection.name !== isolation.mongoDatabase) {
+    if (!connection?.db || connection.name !== deployment.mongoDatabase) {
       return { ready: false, mode, code: 'WEEKLY_DATABASE_MISMATCH' };
     }
 
