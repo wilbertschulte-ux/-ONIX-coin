@@ -5,9 +5,12 @@ const path = require('node:path');
 
 const {
   DeploymentIsolationError,
+  PRODUCTION_CONFIRMATION,
+  PRODUCTION_DATABASE,
   REQUIRED_STAGING_SECRETS,
   STAGING_CONFIRMATION,
   createDeploymentIsolationConfig,
+  createVerifiedProductionDatabaseConfig,
   verifyStagingTelegramBotIdentity,
 } = require('../deploymentIsolation');
 
@@ -31,6 +34,19 @@ function stagingEnvironment(overrides = {}) {
     ADMIN_SECRET: 'staging-admin-secret-000000002',
     ACCOUNT_RECOVERY_SECRET: 'staging-recovery-secret-000003',
     CRON_SECRET: 'staging-cron-secret-0000000004',
+    ...overrides,
+  };
+}
+
+function productionEnvironment(overrides = {}) {
+  return {
+    NODE_ENV: 'production',
+    ONIX_DEPLOY_ENV: 'production',
+    PRODUCTION_DEPLOYMENT_CONFIRMATION: PRODUCTION_CONFIRMATION,
+    MONGO_URI:
+      'mongodb+srv://onix-production.example.mongodb.net/test?retryWrites=true&w=majority',
+    PRODUCTION_MONGODB_DATABASE: PRODUCTION_DATABASE,
+    PRODUCTION_MONGODB_ALLOWED_HOSTS: 'onix-production.example.mongodb.net',
     ...overrides,
   };
 }
@@ -63,6 +79,28 @@ test('existing production deployment remains compatible without the new staging 
     environment: 'production',
     staging: false,
   });
+});
+
+test('verified production database requires exact explicit identity', () => {
+  const config = createVerifiedProductionDatabaseConfig(productionEnvironment());
+  assert.equal(config.productionVerified, true);
+  assert.equal(config.mongoDatabase, 'test');
+  assert.deepEqual([...config.mongoHosts], ['onix-production.example.mongodb.net']);
+
+  for (const [overrides, code] of [
+    [{ ONIX_DEPLOY_ENV: '' }, 'PRODUCTION_ENVIRONMENT_NOT_EXPLICIT'],
+    [{ PRODUCTION_DEPLOYMENT_CONFIRMATION: '' }, 'PRODUCTION_CONFIRMATION_MISSING'],
+    [{ PRODUCTION_MONGODB_DATABASE: 'other' }, 'PRODUCTION_MONGODB_DATABASE_INVALID'],
+    [{ MONGO_URI: 'mongodb://onix-production.example.mongodb.net/other' },
+      'PRODUCTION_MONGODB_DATABASE_FORBIDDEN'],
+    [{ PRODUCTION_MONGODB_ALLOWED_HOSTS: 'other.example.mongodb.net' },
+      'PRODUCTION_MONGODB_HOST_FORBIDDEN'],
+  ]) {
+    assertIsolationCode(
+      () => createVerifiedProductionDatabaseConfig(productionEnvironment(overrides)),
+      code
+    );
+  }
 });
 
 test('production MongoDB host is rejected in staging', () => {
@@ -229,6 +267,24 @@ test('server verifies staging isolation before Telegram getMe, MongoDB and liste
   assert.ok(getMeIndex > configIndex);
   assert.ok(stagingMongoIndex > getMeIndex);
   assert.ok(stagingListenIndex > stagingMongoIndex);
+});
+
+test('server verifies weekly production identity, connection and readiness before listen', () => {
+  const source = fs.readFileSync(path.join(__dirname, '..', 'server.js'), 'utf8');
+  const weeklyBranch = source.indexOf('if (fortuneWheelMode === WEEKLY_MODE)');
+  const productionConfig = source.indexOf(
+    'createVerifiedProductionDatabaseConfig(process.env)',
+    weeklyBranch
+  );
+  const productionConnect = source.indexOf('await mongoose.connect(production.mongoUri)', productionConfig);
+  const readiness = source.indexOf('await assertWeeklyFortuneWheelStartupReady({', productionConnect);
+  const listen = source.indexOf('await listen();', readiness);
+
+  assert.ok(weeklyBranch >= 0);
+  assert.ok(productionConfig > weeklyBranch);
+  assert.ok(productionConnect > productionConfig);
+  assert.ok(readiness > productionConnect);
+  assert.ok(listen > readiness);
 });
 
 test('server reports only a safe startup stage and classified error code', () => {

@@ -1,6 +1,8 @@
 const STAGING_ENVIRONMENT = 'staging';
 const PRODUCTION_ENVIRONMENT = 'production';
 const STAGING_CONFIRMATION = 'ONIX_STAGING_ONLY';
+const PRODUCTION_CONFIRMATION = 'ONIX_PRODUCTION_ONLY';
+const PRODUCTION_DATABASE = 'test';
 const PRODUCTION_FRONTEND_HOST = 'onix-coin.vercel.app';
 
 const REQUIRED_STAGING_SECRETS = Object.freeze([
@@ -35,6 +37,19 @@ function parseAllowlist(value, label, validator) {
   )];
   if (entries.length === 0 || entries.some((entry) => !validator(entry))) {
     fail('STAGING_ALLOWLIST_INVALID', `${label} must contain a valid explicit allowlist`);
+  }
+  return entries;
+}
+
+function parseProductionAllowlist(value, label, validator) {
+  const entries = [...new Set(
+    clean(value)
+      .split(',')
+      .map((entry) => entry.trim().toLowerCase())
+      .filter(Boolean)
+  )];
+  if (entries.length === 0 || entries.some((entry) => !validator(entry))) {
+    fail('PRODUCTION_ALLOWLIST_INVALID', `${label} must contain a valid explicit allowlist`);
   }
   return entries;
 }
@@ -224,6 +239,66 @@ function createDeploymentIsolationConfig(environment = process.env) {
   });
 }
 
+function createVerifiedProductionDatabaseConfig(environment = process.env) {
+  const explicitEnvironment = clean(environment.ONIX_DEPLOY_ENV).toLowerCase();
+  if (explicitEnvironment !== PRODUCTION_ENVIRONMENT) {
+    fail(
+      'PRODUCTION_ENVIRONMENT_NOT_EXPLICIT',
+      'Verified production database access requires explicit ONIX_DEPLOY_ENV=production'
+    );
+  }
+  if (clean(environment.PRODUCTION_DEPLOYMENT_CONFIRMATION) !== PRODUCTION_CONFIRMATION) {
+    fail(
+      'PRODUCTION_CONFIRMATION_MISSING',
+      `Verified production requires PRODUCTION_DEPLOYMENT_CONFIRMATION=${PRODUCTION_CONFIRMATION}`
+    );
+  }
+
+  const expectedDatabase = clean(environment.PRODUCTION_MONGODB_DATABASE);
+  if (expectedDatabase !== PRODUCTION_DATABASE) {
+    fail(
+      'PRODUCTION_MONGODB_DATABASE_INVALID',
+      `Verified production requires database ${PRODUCTION_DATABASE}`
+    );
+  }
+  const allowedHosts = parseProductionAllowlist(
+    environment.PRODUCTION_MONGODB_ALLOWED_HOSTS,
+    'PRODUCTION_MONGODB_ALLOWED_HOSTS',
+    (host) => /^(?:[a-z0-9-]+\.)*[a-z0-9-]+$/.test(host)
+  );
+  const mongoUri = clean(environment.MONGO_URI);
+  let mongoTarget;
+  try {
+    mongoTarget = parseMongoTarget(mongoUri);
+  } catch (error) {
+    fail(
+      error?.code === 'STAGING_MONGODB_HOST_INVALID'
+        ? 'PRODUCTION_MONGODB_HOST_INVALID'
+        : 'PRODUCTION_MONGODB_URI_INVALID',
+      'Production MONGO_URI is invalid'
+    );
+  }
+  if (mongoTarget.database !== PRODUCTION_DATABASE) {
+    fail(
+      'PRODUCTION_MONGODB_DATABASE_FORBIDDEN',
+      `Production MONGO_URI must target database ${PRODUCTION_DATABASE}`
+    );
+  }
+  if (mongoTarget.hosts.some((host) => !allowedHosts.includes(host))) {
+    fail('PRODUCTION_MONGODB_HOST_FORBIDDEN', 'Production MONGO_URI host is not trusted');
+  }
+
+  return Object.freeze({
+    environment: PRODUCTION_ENVIRONMENT,
+    staging: false,
+    production: true,
+    productionVerified: true,
+    mongoUri,
+    mongoDatabase: mongoTarget.database,
+    mongoHosts: Object.freeze([...mongoTarget.hosts]),
+  });
+}
+
 async function verifyStagingTelegramBotIdentity(config, requestBotIdentity) {
   if (!config?.staging) return null;
   if (typeof requestBotIdentity !== 'function') {
@@ -250,9 +325,12 @@ async function verifyStagingTelegramBotIdentity(config, requestBotIdentity) {
 
 module.exports = {
   DeploymentIsolationError,
+  PRODUCTION_CONFIRMATION,
+  PRODUCTION_DATABASE,
   REQUIRED_STAGING_SECRETS,
   STAGING_CONFIRMATION,
   createDeploymentIsolationConfig,
+  createVerifiedProductionDatabaseConfig,
   parseMongoTarget,
   verifyStagingTelegramBotIdentity,
 };

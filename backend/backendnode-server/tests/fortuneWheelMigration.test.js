@@ -3,8 +3,11 @@ const test = require('node:test');
 
 const {
   COLLECTIONS,
+  INDEX_SWITCH_CONFIRMATION,
   LEGACY_CAMPAIGN_KEY,
   MIGRATION_CONFIRMATION,
+  PRODUCTION_MAINTENANCE_CONFIRMATION,
+  PRODUCTION_MIGRATION_CONFIRMATION,
   REQUIRED_INDEXES,
   REQUIRED_ACCOUNT_RECOVERY_LEDGER_VERSION,
   WEEKLY_CAMPAIGN_KEY,
@@ -91,6 +94,20 @@ function stagingEnvironment(overrides = {}) {
     STAGING_MONGODB_DATABASE: 'onix_staging',
     STAGING_MONGODB_ALLOWED_DATABASES: 'onix_staging',
     STAGING_MONGODB_ALLOWED_HOSTS: 'mongo-staging.example.test',
+    ...overrides,
+  };
+}
+
+function productionEnvironment(overrides = {}) {
+  return {
+    NODE_ENV: 'production',
+    ONIX_DEPLOY_ENV: 'production',
+    PRODUCTION_DEPLOYMENT_CONFIRMATION: 'ONIX_PRODUCTION_ONLY',
+    MONGO_URI: 'mongodb+srv://onix-production.example.mongodb.net/test',
+    PRODUCTION_MONGODB_DATABASE: 'test',
+    PRODUCTION_MONGODB_ALLOWED_HOSTS: 'onix-production.example.mongodb.net',
+    FORTUNE_WHEEL_PRODUCTION_MIGRATION_WRITE_ENABLED: 'true',
+    FORTUNE_WHEEL_MIGRATION_TARGET: WEEKLY_CAMPAIGN_KEY,
     ...overrides,
   };
 }
@@ -296,14 +313,17 @@ test('post-switch dry-run still blocks a conflicting target inventory', () => {
   assert.equal(codes.has('TARGET_INVENTORY_CONFLICT'), true);
 });
 
-test('dry-run is the default but still requires confirmed isolated staging', () => {
+test('dry-run is the default and production still requires verified identity', () => {
   const result = assertMigrationEnvironment({ environment: stagingEnvironment() });
   assert.equal(result.apply, false);
   assert.equal(result.deployment.staging, true);
   assert.throws(
     () => assertMigrationEnvironment({ environment: { NODE_ENV: 'production' } }),
-    (error) => error.code === 'MIGRATION_STAGING_REQUIRED'
+    (error) => error.code === 'PRODUCTION_ENVIRONMENT_NOT_EXPLICIT'
   );
+  const production = assertMigrationEnvironment({ environment: productionEnvironment() });
+  assert.equal(production.apply, false);
+  assert.equal(production.deployment.productionVerified, true);
 });
 
 test('writes fail closed without every explicit gate and verified backup reference', () => {
@@ -372,19 +392,36 @@ test('implemented Account Recovery capability satisfies the migration guard', ()
   assert.equal(result.apply, true);
 });
 
-test('unknown or production deployment environment can never enable migration writes', () => {
-  for (const environment of [
-    stagingEnvironment({ ONIX_DEPLOY_ENV: 'production' }),
-    stagingEnvironment({ ONIX_DEPLOY_ENV: 'unexpected' }),
-  ]) {
-    assert.throws(() => assertMigrationEnvironment({
-      environment,
-      apply: true,
-      confirmation: MIGRATION_CONFIRMATION,
-      backupReference: 'staging-backup-20261107',
-      accountRecoveryLedgerVersion: REQUIRED_ACCOUNT_RECOVERY_LEDGER_VERSION,
-    }));
-  }
+test('production writes require separate authorization, maintenance and confirmation', () => {
+  const base = productionEnvironment();
+  const options = {
+    environment: base,
+    apply: true,
+    confirmation: PRODUCTION_MIGRATION_CONFIRMATION,
+    maintenanceConfirmation: PRODUCTION_MAINTENANCE_CONFIRMATION,
+    backupReference: 'production-backup-20261218',
+    accountRecoveryLedgerVersion: REQUIRED_ACCOUNT_RECOVERY_LEDGER_VERSION,
+  };
+  assert.equal(assertMigrationEnvironment(options).deployment.productionVerified, true);
+  assert.throws(
+    () => assertMigrationEnvironment({ ...options, environment: productionEnvironment({
+      FORTUNE_WHEEL_PRODUCTION_MIGRATION_WRITE_ENABLED: '',
+    }) }),
+    (error) => error.code === 'PRODUCTION_MIGRATION_WRITE_NOT_ENABLED'
+  );
+  assert.throws(
+    () => assertMigrationEnvironment({ ...options, maintenanceConfirmation: '' }),
+    (error) => error.code === 'PRODUCTION_MIGRATION_MAINTENANCE_NOT_CONFIRMED'
+  );
+  assert.throws(
+    () => assertMigrationEnvironment({ ...options, confirmation: MIGRATION_CONFIRMATION }),
+    (error) => error.code === 'PRODUCTION_MIGRATION_CONFIRMATION_MISMATCH'
+  );
+  assert.throws(() => assertMigrationEnvironment({
+    ...options,
+    environment: productionEnvironment({ ONIX_DEPLOY_ENV: 'unexpected' }),
+  }));
+  assert.equal(INDEX_SWITCH_CONFIRMATION, 'DROP EXACT LEGACY PROGRESS INDEX');
 });
 
 test('required index plan never includes dropping the legacy progress index', () => {

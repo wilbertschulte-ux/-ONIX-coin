@@ -16,14 +16,17 @@ const FortuneWheelPrizeEntitlement = require('../models/FortuneWheelPrizeEntitle
 const PhysicalPrizeRequest = require('../models/PhysicalPrizeRequest');
 const {
   COLLECTIONS,
+  INDEX_SWITCH_CONFIRMATION,
   LEGACY_CAMPAIGN_KEY,
   MIGRATION_CONFIRMATION,
   REQUIRED_ACCOUNT_RECOVERY_LEDGER_VERSION,
   REQUIRED_INDEXES,
   WEEKLY_CAMPAIGN_KEY,
   analyzeFortuneWheelMigration,
+  applyFortuneWheelIndexSwitch,
   applyFortuneWheelMigration,
   loadMigrationSnapshot,
+  planFortuneWheelIndexSwitch,
 } = require('../fortuneWheelMigration');
 const {
   checkWeeklyFortuneWheelStorageReadiness,
@@ -282,6 +285,8 @@ test('real migration preflight, apply, indexes, backfill, inventory, and idempot
   };
   const first = await applyFortuneWheelMigration(options);
   assert.equal(first.after.ok, true);
+  assert.equal(first.preservation.verified, true);
+  assert.deepEqual(first.preservation.before, first.preservation.after);
   assert.equal(first.after.counts.entitlementsAlreadyBackfilled, 1);
   const second = await applyFortuneWheelMigration(options);
   assert.equal(second.after.counts.entitlementsToBackfill, 0);
@@ -369,15 +374,108 @@ test('migration writes roll back atomically when an operation fails', async () =
   assert.equal(await FortuneWheelPrizeEntitlement.countDocuments({ telegramId: '9300000099' }), 0);
 });
 
-test('manual legacy index switch enables weekly storage while legacy documents remain readable', async () => {
+test('index switch rejects a legacy index with the expected name but wrong options', async () => {
+  const collection = mongoose.connection.db.collection(COLLECTIONS.progress);
+  await collection.dropIndex(REQUIRED_INDEXES.progressLegacy.name);
+  await collection.createIndex(REQUIRED_INDEXES.progressLegacy.key, {
+    unique: false,
+    name: REQUIRED_INDEXES.progressLegacy.name,
+  });
+  const plan = await planFortuneWheelIndexSwitch({ connection: mongoose.connection });
+  assert.equal(plan.ok, false);
+  assert.equal(plan.blockers.some(
+    (blocker) => blocker.code === 'INDEX_SWITCH_LEGACY_INDEX_MISMATCH'
+  ), true);
+  await collection.dropIndex(REQUIRED_INDEXES.progressLegacy.name);
+  await collection.createIndex(REQUIRED_INDEXES.progressLegacy.key, {
+    unique: true,
+    name: REQUIRED_INDEXES.progressLegacy.name,
+  });
+});
+
+test('index switch reports the exact partial state when post-drop readiness fails', async () => {
+  const db = mongoose.connection.db;
+  const progressCollection = db.collection(COLLECTIONS.progress);
+  const inventoryCollection = db.collection(COLLECTIONS.inventory);
+  const options = {
+    connection: mongoose.connection,
+    environment: migrationEnvironment,
+    confirmation: MIGRATION_CONFIRMATION,
+    backupReference: 'weekly-integration-backup-001',
+    accountRecoveryLedgerVersion: REQUIRED_ACCOUNT_RECOVERY_LEDGER_VERSION,
+    apply: true,
+    indexSwitchConfirmation: INDEX_SWITCH_CONFIRMATION,
+  };
+  const update = await inventoryCollection.updateOne(
+    { campaignKey: WEEKLY_CAMPAIGN_KEY, prizeCode: 'iphone_duo' },
+    { $set: { capacity: 99 } }
+  );
+  assert.equal(update.modifiedCount, 1);
+  try {
+    await assert.rejects(applyFortuneWheelIndexSwitch(options), (error) => {
+      assert.equal(error.code, 'INDEX_SWITCH_READINESS_FAILED');
+      assert.equal(error.details.partialState, 'LEGACY_INDEX_DROPPED');
+      assert.equal(error.details.readinessCode, 'WEEKLY_INVENTORY_NOT_READY');
+      return true;
+    });
+  } finally {
+    const indexes = await progressCollection.indexes();
+    if (!indexes.some((index) => index.name === REQUIRED_INDEXES.progressLegacy.name)) {
+      await progressCollection.createIndex(REQUIRED_INDEXES.progressLegacy.key, {
+        unique: true,
+        name: REQUIRED_INDEXES.progressLegacy.name,
+      });
+    }
+    await inventoryCollection.updateOne(
+      { campaignKey: WEEKLY_CAMPAIGN_KEY, prizeCode: 'iphone_duo' },
+      { $set: { capacity: 100 } }
+    );
+  }
+});
+
+test('controlled legacy index switch is dry-run by default, exact, authorized and preserves legacy data', async () => {
   const before = await checkWeeklyFortuneWheelStorageReadiness({ connection: mongoose.connection });
   assert.equal(before.ready, false);
   assert.equal(before.code, 'WEEKLY_LEGACY_PROGRESS_INDEX_ACTIVE');
-  await mongoose.connection.db.collection(COLLECTIONS.progress).dropIndex(REQUIRED_INDEXES.progressLegacy.name);
+
+  const options = {
+    connection: mongoose.connection,
+    environment: migrationEnvironment,
+    confirmation: MIGRATION_CONFIRMATION,
+    backupReference: 'weekly-integration-backup-001',
+    accountRecoveryLedgerVersion: REQUIRED_ACCOUNT_RECOVERY_LEDGER_VERSION,
+  };
+  const dryRun = await applyFortuneWheelIndexSwitch(options);
+  assert.equal(dryRun.applied, false);
+  assert.equal(dryRun.before.legacyIndexPresent, true);
+  assert.ok((await mongoose.connection.db.collection(COLLECTIONS.progress).indexes())
+    .some((index) => index.name === REQUIRED_INDEXES.progressLegacy.name));
+
+  await assert.rejects(
+    applyFortuneWheelIndexSwitch({ ...options, apply: true }),
+    (error) => error.code === 'INDEX_SWITCH_CONFIRMATION_MISMATCH'
+  );
+  const switched = await applyFortuneWheelIndexSwitch({
+    ...options,
+    apply: true,
+    indexSwitchConfirmation: INDEX_SWITCH_CONFIRMATION,
+  });
+  assert.equal(switched.applied, true);
+  assert.equal(switched.partialState, 'LEGACY_INDEX_DROPPED_AND_VERIFIED');
+  assert.equal(switched.readiness.ready, true);
   const after = await checkWeeklyFortuneWheelStorageReadiness({ connection: mongoose.connection });
   assert.equal(after.ready, true);
   assert.ok(await FortuneWheelProgress.findOne({ campaignKey: STAGING_LEGACY_CAMPAIGN_KEY, telegramId: LEGACY_PLAYER }));
   assert.ok(await PhysicalPrizeRequest.findOne({ campaignKey: STAGING_LEGACY_CAMPAIGN_KEY, telegramId: LEGACY_PLAYER }));
+  assert.equal((await User.findOne({ telegramId: LEGACY_PLAYER }).lean()).balance, 300000);
+
+  const repeated = await applyFortuneWheelIndexSwitch({
+    ...options,
+    apply: true,
+    indexSwitchConfirmation: INDEX_SWITCH_CONFIRMATION,
+  });
+  assert.equal(repeated.applied, false);
+  assert.equal(repeated.partialState, 'ALREADY_SWITCHED');
 });
 
 test('concurrent first spin, idempotent retry, conflicting key, limit, and weekly reset are atomic', async () => {

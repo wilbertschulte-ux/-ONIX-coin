@@ -11,6 +11,7 @@ const {
 } = require('./telegramWebhookSecurity');
 const {
   createDeploymentIsolationConfig,
+  createVerifiedProductionDatabaseConfig,
   verifyStagingTelegramBotIdentity,
 } = require('./deploymentIsolation');
 const { getSafeStartupFailure } = require('./startupDiagnostics');
@@ -185,9 +186,18 @@ async function bootstrap() {
 
   if (!isolation.staging) {
     if (fortuneWheelMode === WEEKLY_MODE) {
-      const error = new Error('Weekly Fortune Wheel is staging-only before production activation');
-      error.code = 'WEEKLY_STAGING_REQUIRED';
-      throw error;
+      const production = createVerifiedProductionDatabaseConfig(process.env);
+      startupStage = 'mongodb-connect';
+      await mongoose.connect(production.mongoUri);
+      console.log("Verified production MongoDB connected");
+      startupStage = 'fortune-wheel-readiness';
+      await assertWeeklyFortuneWheelStartupReady({
+        connection: mongoose.connection,
+        environment: process.env,
+      });
+      startupStage = 'http-listen';
+      await listen();
+      return;
     }
     // Preserve the existing production startup behavior unless staging is
     // explicitly selected through ONIX_DEPLOY_ENV.
